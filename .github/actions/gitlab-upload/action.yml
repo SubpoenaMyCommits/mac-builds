@@ -42,9 +42,10 @@ runs:
         fi
         for f in "$DIR"/*; do
           name=$(basename "$f")
+          enc=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$name")
+          link="$api/projects/$pid/packages/generic/$PACKAGE/$version/$enc"
           curl --fail --silent --show-error -H "PRIVATE-TOKEN: $GL_TOKEN" \
-            --upload-file "$f" "$api/projects/$pid/packages/generic/$PACKAGE/$version/$name" > /dev/null
-          link="$api/projects/$pid/packages/generic/$PACKAGE/$version/$name"
+            --upload-file "$f" "$link" > /dev/null
           echo "Uploaded $name" >> "$GITHUB_STEP_SUMMARY"
           if [ "$have_release" = "200" ]; then
             curl --silent --show-error -H "PRIVATE-TOKEN: $GL_TOKEN" \

@@ -1,0 +1,126 @@
+name: NOTORYX Core Android (fetch / publish)
+
+# fetch:   downloads the unsigned APK from the latest successful GitLab CI
+#          android-apk job on <ref> and keeps it as a workflow artifact.
+# publish: takes the release-key-signed files from the DRAFT GitHub release
+#          <tag> in this repo (drafts are not public), uploads them to the
+#          GitLab releases project, creates the GitLab release if needed,
+#          links the Mac files of the same version, then deletes the draft.
+# Signing never happens here: the key stays on the Mac.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: fetch or publish
+        required: true
+        default: fetch
+        type: choice
+        options: [fetch, publish]
+      ref:
+        description: "fetch: source branch in Notoryx/notoryx-core"
+        required: false
+        default: dev
+      tag:
+        description: "publish: release tag, e.g. v10.1.0-rc.36"
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  SOURCE: Notoryx/notoryx-core
+  RELEASES: notoryx1/notoryx-core-releases
+
+jobs:
+  fetch:
+    if: inputs.mode == 'fetch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK from GitLab CI
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          api=https://gitlab.com/api/v4
+          pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$SOURCE")
+          ref=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$REF")
+          job=$(curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/jobs?scope=success&per_page=100" \
+            | python3 -c "import json,sys,os;print(next(j['id'] for j in json.load(sys.stdin) if j['name']=='android-apk' and j['ref']==os.environ['REF']))")
+          echo "GitLab job $job" >> "$GITHUB_STEP_SUMMARY"
+          curl -sfL -H "PRIVATE-TOKEN: $GL_TOKEN" -o art.zip "$api/projects/$pid/jobs/$job/artifacts"
+          unzip -q art.zip
+          ls -l dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-android-unsigned
+          path: dist/*.apk
+          retention-days: 7
+
+  publish:
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get signed files from the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist
+          ls -l dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Create the GitLab release if missing
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          api=https://gitlab.com/api/v4
+          pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$RELEASES")
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/releases/$TAG")
+          if [ "$code" != "200" ]; then
+            apk=$(ls dist/*.apk | head -1); full=$(basename "$apk" | sed -E 's/^NOTORYX-Core-(.*)-arm64-v8a\.apk$/\1/')
+            sum=$(sha256sum "$apk" | cut -d' ' -f1)
+            printf '## NOTORYX Core %s\n\nAndroid ARM64 and macOS universal builds.\n\n**APK SHA-256:** `%s`\n\nFiles are listed under Assets below.\n' "$full" "$sum" > notes.md
+            curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" \
+              --data-urlencode "tag_name=$TAG" --data-urlencode "ref=main" \
+              --data-urlencode "name=NOTORYX Core $full" --data-urlencode "description@notes.md" \
+              "$api/projects/$pid/releases" > /dev/null
+            echo "Created release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: ${{ env.RELEASES }}
+          tag: ${{ inputs.tag }}
+          package: notoryx-core
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Link the Mac files of the same version
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          api=https://gitlab.com/api/v4
+          pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$RELEASES")
+          version=${TAG#v}
+          have=$(curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/releases/$TAG" | python3 -c "import json,sys;print('\n'.join(l['name'] for l in json.load(sys.stdin)['assets']['links']))")
+          pkg=$(curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/packages?package_name=core-macos&package_version=$version" \
+            | python3 -c "import json,sys;d=[p for p in json.load(sys.stdin) if p['name']=='core-macos'];print(d[0]['id'] if d else '')")
+          if [ -z "$pkg" ]; then echo "::warning::No Mac package $version yet"; exit 0; fi
+          curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/packages/$pkg/package_files" \
+            | python3 -c "import json,sys;[print(f['file_name']) for f in json.load(sys.stdin)]" | sort -u | while read -r name; do
+            if printf '%s\n' "$have" | grep -qxF "$name"; then continue; fi
+            enc=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "$name")
+            curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" --data-urlencode "name=$name" \
+              --data-urlencode "url=$api/projects/$pid/packages/generic/core-macos/$version/$enc" --data "link_type=package" \
+              "$api/projects/$pid/releases/$TAG/assets/links" > /dev/null
+            echo "Linked $name" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Delete the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
