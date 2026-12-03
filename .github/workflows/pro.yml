@@ -1,6 +1,7 @@
-name: NOTORYX PRO macOS
+name: NOTORYX PRO macOS and Windows
 
-# Universal (Intel + Apple silicon) NOTORYX PRO.app from GitLab Notoryx/notoryx-PRO.
+# Universal (Intel + Apple silicon) NOTORYX PRO.app and the Windows x64 build,
+# from GitLab notoryx1/notoryx-pro. Android builds run on GitLab itself.
 on:
   workflow_dispatch:
     inputs:
@@ -9,7 +10,7 @@ on:
         required: false
         default: ''
       tag:
-        description: Release tag to attach the zip to on GitLab (empty = build only)
+        description: Release tag to attach the zips to on GitLab (empty = build only)
         required: false
         default: ''
 
@@ -24,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/gitlab-source
         with:
-          project: Notoryx/notoryx-PRO
+          project: notoryx1/notoryx-pro
           ref: ${{ inputs.ref }}
           token: ${{ secrets.GITLAB_TOKEN }}
       - uses: subosito/flutter-action@v2
@@ -50,10 +51,69 @@ jobs:
           name: pro-macos
           path: dist/
           retention-days: 30
+
+  windows:
+    # local_auth_windows still needs /await, which Visual Studio 2026 removed.
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-pro
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Build
+        working-directory: src
+        run: |
+          flutter pub get
+          flutter build windows --release
+      - name: Zip and checksum the app
+        working-directory: src
+        shell: pwsh
+        run: |
+          $version = ((Select-String -Path pubspec.yaml -Pattern '^version: ').Line -split ' ')[1].Split('+')[0]
+          New-Item -ItemType Directory ../dist | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "../dist/NOTORYX-PRO-$version-windows-x64.zip"
+          $hash = (Get-FileHash "../dist/NOTORYX-PRO-$version-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          # Plain LF line ending, so sha256sum -c reads the file name correctly.
+          [IO.File]::WriteAllText("$PWD/../dist/SHA256SUMS-windows.txt", "$hash  NOTORYX-PRO-$version-windows-x64.zip`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pro-windows
+          path: dist/
+          retention-days: 30
+
+  publish:
+    if: inputs.tag != ''
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pro-macos
+          path: dist-macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: pro-windows
+          path: dist-windows
       - uses: ./.github/actions/gitlab-upload
         with:
           project: notoryx1/notoryx-pro-releases
           tag: ${{ inputs.tag }}
           package: pro-macos
-          files: dist
+          files: dist-macos
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-pro-releases
+          tag: ${{ inputs.tag }}
+          package: pro-windows
+          files: dist-windows
           token: ${{ secrets.GITLAB_TOKEN }}
