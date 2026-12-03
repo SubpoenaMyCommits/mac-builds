@@ -1,0 +1,274 @@
+name: NOTORYX Connect Android, macOS and Windows
+
+# Builds NOTORYX Connect from GitLab notoryx1/notoryx-connect: the signed
+# Android APK and AAB, the universal macOS app (ad hoc signed, not notarized)
+# and the Windows x64 zip and installer. With a tag, every file is uploaded to
+# GitLab notoryx1/notoryx-connect-releases and linked from that release.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+      tag:
+        description: Release tag to attach the files to on GitLab, e.g. v1.0.0-beta.55 (empty = build only)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BASTION_KEYSTORE_BASE64: ${{ secrets.BASTION_KEYSTORE_BASE64 }}
+      BASTION_STORE_PASSWORD: ${{ secrets.BASTION_STORE_PASSWORD }}
+      BASTION_KEY_PASSWORD: ${{ secrets.BASTION_KEY_PASSWORD }}
+      BASTION_KEY_ALIAS: ${{ secrets.BASTION_KEY_ALIAS }}
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - id: source
+        uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-connect
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Check the signing secrets
+        run: |
+          for v in BASTION_KEYSTORE_BASE64 BASTION_STORE_PASSWORD BASTION_KEY_PASSWORD BASTION_KEY_ALIAS; do
+            if [ -z "${!v}" ]; then echo "::error::The $v secret is not set on this repo."; exit 1; fi
+          done
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Install Android NDK (retries corrupted downloads)
+        uses: ./src/.github/actions/install-android-ndk
+      - name: Prepare Android and signing
+        run: |
+          python3 scripts/check_release_hygiene.py
+          flutter create --no-pub --platforms=android --org com.bastionmesh --project-name bastion .
+          # flutter create replaces pubspec.lock with a template; restore the committed one.
+          git checkout -- pubspec.lock
+          rm -f test/widget_test.dart
+          python3 scripts/prepare_android.py
+          python3 scripts/configure_android_signing.py
+          flutter pub get --enforce-lockfile
+          dart run flutter_launcher_icons
+          test -f android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+      - name: Build signed APK and AAB
+        run: |
+          flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/release-symbols
+          flutter build appbundle --release --obfuscate --split-debug-info=build/bundle-symbols
+      - name: Verify signature and package
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          # pubspec version 1.0.0-beta.55+71 -> NOTORYX-Connect-1.0.0-beta.55-71
+          VERSION=$(sed -n 's/^version: *\([^+]*\)+\(.*\)$/\1-\2/p' pubspec.yaml)
+          test -n "$VERSION"
+          NAME="NOTORYX-Connect-$VERSION"
+          mkdir -p ../dist ../symbols
+          cp build/app/outputs/flutter-apk/app-release.apk "../dist/$NAME.apk"
+          cp build/app/outputs/bundle/release/app-release.aab "../dist/$NAME.aab"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --verbose --print-certs "../dist/$NAME.apk" > ../dist/SIGNATURE.txt
+          python3 scripts/verify_release_package.py "../dist/$NAME.apk" ../dist/SIGNATURE.txt
+          jarsigner -verify "../dist/$NAME.aab"
+          (cd ../dist && sha256sum "$NAME.apk" "$NAME.aab" > SHA256SUMS-Android.txt && cat SHA256SUMS-Android.txt)
+          printf 'Version: %s\nCommit: %s\nRun: %s\n' "$VERSION" "$SOURCE_SHA" "$GITHUB_RUN_ID" > ../dist/BUILD-INFO-Android.txt
+          cp -r build/release-symbols build/bundle-symbols ../symbols/
+      - name: Remove signing material
+        if: always()
+        run: rm -f android/app/bastion-upload.p12 android/key.properties
+      # Kept for a day only: the files that matter go to GitLab.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connect-android
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+      # Debug symbols to read crash reports; never published.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connect-android-symbols
+          path: symbols/
+          retention-days: 90
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - id: source
+        uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-connect
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Generate and prepare the macOS project
+        run: |
+          flutter create --no-pub --platforms=macos --org com.bastionmesh --project-name bastion .
+          git checkout -- pubspec.lock
+          rm -f test/widget_test.dart
+          python3 scripts/prepare_macos.py
+          flutter pub get --enforce-lockfile
+          dart run flutter_launcher_icons -f tool/macos_launcher_icons.yaml
+      - name: Build universal macOS app
+        run: flutter build macos --release
+      - name: Check architectures
+        run: |
+          APP="build/macos/Build/Products/Release/NOTORYX Connect.app"
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/NOTORYX Connect")
+          echo "Architectures: $ARCHS"
+          case "$ARCHS" in *x86_64*) ;; *) echo "No Intel (x86_64) slice"; exit 1;; esac
+          case "$ARCHS" in *arm64*) ;; *) echo "No Apple silicon (arm64) slice"; exit 1;; esac
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "com.bastionmesh.connect"
+      - name: Sign ad hoc and package
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          APP="build/macos/Build/Products/Release/NOTORYX Connect.app"
+          # Frameworks first, then the app with its entitlements (a plain
+          # --deep re-sign would strip Bluetooth, network and camera).
+          codesign --force --deep --sign - "$APP"
+          codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$APP"
+          codesign --verify --deep --strict "$APP"
+          codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "com.apple.security.device.bluetooth"
+          VERSION=$(sed -n 's/^version: *\([^+]*\)+\(.*\)$/\1-\2/p' pubspec.yaml)
+          test -n "$VERSION"
+          mkdir -p ../dist
+          ditto -c -k --keepParent "$APP" "../dist/NOTORYX-Connect-$VERSION-macOS-universal.zip"
+          (cd ../dist && shasum -a 256 -- *.zip > SHA256SUMS-macOS.txt && cat SHA256SUMS-macOS.txt)
+          printf 'Version: %s\nCommit: %s\nRun: %s\n' "$VERSION" "$SOURCE_SHA" "$GITHUB_RUN_ID" > ../dist/BUILD-INFO-macOS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connect-macos
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - id: source
+        uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-connect
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Generate and prepare the Windows project
+        run: |
+          flutter create --no-pub --platforms=windows --org com.bastionmesh --project-name bastion .
+          git checkout -- pubspec.lock
+          rm -f test/widget_test.dart
+          python scripts/prepare_windows.py
+          cp branding/notoryx-icon.ico windows/runner/resources/app_icon.ico
+          flutter pub get --enforce-lockfile
+      - name: Build
+        run: flutter build windows --release
+      - name: Package
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          $Line = Select-String -Path pubspec.yaml -Pattern '^version: *(.+)\+(.+)$'
+          $Version = $Line.Matches[0].Groups[1].Value + '-' + $Line.Matches[0].Groups[2].Value
+          $Release = 'build/windows/x64/runner/Release'
+          if (-not (Test-Path "$Release/notoryx_connect.exe")) { throw 'notoryx_connect.exe was not built' }
+          if (-not (Get-ChildItem "$Release" -Recurse -Filter '*sqlite3*.dll')) { throw 'The SQLite library is missing' }
+          New-Item -ItemType Directory -Force ../dist | Out-Null
+          Compress-Archive -Path "$Release/*" -DestinationPath "../dist/NOTORYX-Connect-$Version-Windows-x64.zip"
+          $Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $Iscc)) {
+            foreach ($try in 1..3) { choco install innosetup -y --no-progress; if (Test-Path $Iscc) { break }; Start-Sleep -Seconds (20 * $try) }
+          }
+          if (-not (Test-Path $Iscc)) { throw 'Inno Setup could not be installed' }
+          $Dist = (Resolve-Path ../dist).Path
+          & $Iscc "/DAppVersion=$Version" "/DSourceDir=$PWD\build\windows\x64\runner\Release" "/DOutputDir=$Dist" installer\notoryx_connect.iss
+          if ($LASTEXITCODE -ne 0) { throw 'The installer did not build' }
+          if (-not (Test-Path "../dist/NOTORYX-Connect-$Version-Windows-x64-setup.exe")) { throw 'The installer is missing' }
+          # Unix line endings, so sha256sum -c works on macOS and Linux too.
+          $Sums = (Get-FileHash ../dist/*.zip, ../dist/*-setup.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" }) -join "`n"
+          [IO.File]::WriteAllText("$Dist/SHA256SUMS-Windows.txt", "$Sums`n")
+          [IO.File]::WriteAllText("$Dist/BUILD-INFO-Windows.txt", "Version: $Version`nCommit: $env:SOURCE_SHA`nRun: $env:GITHUB_RUN_ID`n")
+      - name: Check the checksum file
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS-Windows.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connect-windows
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: inputs.tag != ''
+    needs: [android, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: connect-android
+          path: dist-android
+      - uses: actions/download-artifact@v4
+        with:
+          name: connect-macos
+          path: dist-macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: connect-windows
+          path: dist-windows
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-connect-releases
+          tag: ${{ inputs.tag }}
+          package: connect-android
+          files: dist-android
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-connect-releases
+          tag: ${{ inputs.tag }}
+          package: connect-macos
+          files: dist-macos
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-connect-releases
+          tag: ${{ inputs.tag }}
+          package: connect-windows
+          files: dist-windows
+          token: ${{ secrets.GITLAB_TOKEN }}
