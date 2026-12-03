@@ -1,0 +1,39 @@
+name: GitLab token check
+
+# Says whether the GITLAB_TOKEN secret can publish: its scopes, and its access
+# level on each releases project. Prints no secret. Run by hand when an upload
+# to GitLab is refused (HTTP 403).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Token scopes and project access
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          api=https://gitlab.com/api/v4
+          if [ -z "$GL_TOKEN" ]; then echo "::error::GITLAB_TOKEN is not set"; exit 1; fi
+          echo "== token"
+          curl -s -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/personal_access_tokens/self" |
+            jq -r '"scopes: \(.scopes // "n/a")  active: \(.active // "n/a")  expires: \(.expires_at // "n/a")  message: \(.message // "")"' || true
+          echo "== access level per project (30 developer, 40 maintainer, 50 owner; packages and releases need 30+)"
+          for p in notoryx-core-releases notoryx-core-independent-releases notoryx-core-ham-releases \
+                   notoryx-pro-releases notoryx-connect-releases notoryx-ops-releases notoryx-forge-releases; do
+            curl -s -w '\n%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/notoryx1%2F$p" > out.txt
+            code=$(tail -1 out.txt); sed -i '$d' out.txt
+            level=$(jq -r '[.permissions.project_access.access_level, .permissions.group_access.access_level] | map(select(. != null)) | max // "none"' out.txt 2>/dev/null || echo "?")
+            pk=$(jq -r '.packages_enabled // "?"' out.txt 2>/dev/null || echo "?")
+            echo "notoryx1/$p: HTTP $code, access level $level, packages enabled $pk"
+          done
+          echo "== upload test (a 1-byte file to notoryx1/notoryx-pro-releases, package token-check)"
+          printf x > probe.txt
+          curl -s -o resp.txt -w 'HTTP %{http_code}\n' -H "PRIVATE-TOKEN: $GL_TOKEN" \
+            --upload-file probe.txt "$api/projects/notoryx1%2Fnotoryx-pro-releases/packages/generic/token-check/0.0.${GITHUB_RUN_NUMBER}/probe.txt"
+          head -c 300 resp.txt; echo
