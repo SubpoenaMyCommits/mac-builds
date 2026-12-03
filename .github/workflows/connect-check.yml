@@ -1,0 +1,39 @@
+name: NOTORYX Connect check
+
+# The same check GitLab CI runs (analyze and the full test suite) for a
+# branch or commit of GitLab notoryx1/notoryx-connect, e.g. a merge request.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+
+run-name: Connect check ${{ inputs.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-connect
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test --timeout 90s
