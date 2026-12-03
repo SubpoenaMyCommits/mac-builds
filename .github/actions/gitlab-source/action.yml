@@ -1,0 +1,38 @@
+name: Source from GitLab
+description: Clones a private GitLab project into ./src using the GITLAB_TOKEN secret.
+inputs:
+  project:
+    description: GitLab project path, e.g. Notoryx/notoryx-core
+    required: true
+  ref:
+    description: Branch, tag or commit; empty means the project's default branch
+    required: false
+    default: ''
+  token:
+    description: GitLab token with read_repository
+    required: true
+outputs:
+  sha:
+    description: The commit that was built
+    value: ${{ steps.clone.outputs.sha }}
+runs:
+  using: composite
+  steps:
+    - id: clone
+      shell: bash
+      env:
+        GL_TOKEN: ${{ inputs.token }}
+        PROJECT: ${{ inputs.project }}
+        REF: ${{ inputs.ref }}
+      run: |
+        if [ -z "$GL_TOKEN" ]; then
+          echo "::error::The GITLAB_TOKEN secret is not set on this repo."
+          exit 1
+        fi
+        url="https://oauth2:${GL_TOKEN}@gitlab.com/${PROJECT}.git"
+        git -c advice.detachedHead=false clone --quiet --filter=blob:none "$url" src
+        if [ -n "$REF" ]; then git -C src -c advice.detachedHead=false checkout --quiet "$REF"; fi
+        git -C src remote set-url origin "https://gitlab.com/${PROJECT}.git"
+        sha=$(git -C src rev-parse HEAD)
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        echo "Building ${PROJECT} at $(git -C src log -1 --format='%h %s')" >> "$GITHUB_STEP_SUMMARY"

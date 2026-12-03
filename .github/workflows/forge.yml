@@ -1,0 +1,117 @@
+name: NOTORYX Forge macOS
+
+# Universal NOTORYX Forge (Tauri) from GitLab Notoryx/NOTORYX-Forge: .dmg and
+# zipped .app, optionally with the offline firmware pack inside. Unsigned unless
+# the Apple signing secrets from the app's docs/SIGNING.md are set here.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+      tag:
+        description: Release tag to attach the files to on GitLab (empty = build only)
+        required: false
+        default: ''
+      with_firmware:
+        description: Put the offline firmware pack inside the app
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    if: inputs.with_firmware
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-Forge
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Build the firmware pack from the official releases
+        working-directory: src
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -I tools/build_firmware_pack.py --out firmware-pack --zip ../NOTORYX-Forge-firmware-pack.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-pack
+          path: NOTORYX-Forge-firmware-pack.zip
+          retention-days: 2
+          compression-level: 0
+
+  mac:
+    needs: firmware
+    if: always() && (needs.firmware.result == 'success' || needs.firmware.result == 'skipped')
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-Forge
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/src-tauri
+      - working-directory: src
+        run: npm ci
+      - name: Unpack the firmware pack into the app
+        if: inputs.with_firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-pack
+          path: pack
+      - if: inputs.with_firmware
+        run: |
+          python3 -c "import zipfile; zipfile.ZipFile('pack/NOTORYX-Forge-firmware-pack.zip').extractall('src/src-tauri')"
+          echo 'TAURI_EXTRA={"bundle":{"resources":{"firmware/":"firmware/"}}}' >> "$GITHUB_ENV"
+      - name: Mac signing and notarizing (when set up)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then echo "Not set up: the Mac app stays unsigned."; exit 0; fi
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            echo "$v=${!v}" >> "$GITHUB_ENV"
+          done
+      - name: Build
+        working-directory: src
+        run: |
+          if [ -n "$TAURI_EXTRA" ]; then npx tauri build --target universal-apple-darwin --bundles app,dmg --config "$TAURI_EXTRA"
+          else npx tauri build --target universal-apple-darwin --bundles app,dmg; fi
+      - name: Collect
+        run: |
+          mkdir -p dist
+          find src/src-tauri/target -path '*/bundle/*' -name '*.dmg' -exec cp {} dist/ \;
+          (cd src/src-tauri/target/universal-apple-darwin/release/bundle/macos && ditto -c -k --keepParent "NOTORYX Forge.app" "$GITHUB_WORKSPACE/dist/NOTORYX-Forge-macos-universal.app.zip")
+          cd dist && shasum -a 256 * > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-macos
+          path: dist/
+          retention-days: 30
+          compression-level: 0
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-forge-releases
+          tag: ${{ inputs.tag }}
+          package: forge-macos
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}

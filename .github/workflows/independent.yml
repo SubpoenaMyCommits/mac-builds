@@ -1,0 +1,59 @@
+name: NOTORYX Independent macOS
+
+# Universal (Intel + Apple silicon) NOTORYX Independent.app from GitLab Notoryx/notoryx-core-independent.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+      tag:
+        description: Release tag to attach the zip to on GitLab (empty = build only)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/notoryx-core-independent
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Build
+        working-directory: src
+        run: |
+          flutter pub get
+          flutter build macos --release
+      - name: Zip and checksum the app
+        working-directory: src
+        run: |
+          version=$(grep '^version:' pubspec.yaml | cut -d' ' -f2 | cut -d+ -f1)
+          mkdir -p ../dist
+          ditto -c -k --keepParent "build/macos/Build/Products/Release/NOTORYX Independent.app" \
+            "../dist/NOTORYX-Independent-$version-macos.zip"
+          cd ../dist && shasum -a 256 *.zip > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: independent-macos
+          path: dist/
+          retention-days: 30
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-core-independent-releases
+          tag: ${{ inputs.tag }}
+          package: independent-macos
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}

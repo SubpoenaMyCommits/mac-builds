@@ -1,0 +1,52 @@
+name: Upload to a GitLab release
+description: >
+  Uploads files to the generic package registry of a GitLab releases project
+  and links them from the release for the given tag. Does nothing when tag is empty.
+inputs:
+  project:
+    description: GitLab releases project path, e.g. notoryx1/notoryx-core-releases
+    required: true
+  tag:
+    description: Release tag, e.g. v10.1.0-rc.35; empty skips the upload
+    required: false
+    default: ''
+  package:
+    description: Package name in the registry
+    required: true
+  files:
+    description: Directory whose files are uploaded
+    required: true
+  token:
+    description: GitLab token with api scope
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: inputs.tag != ''
+      shell: bash
+      env:
+        GL_TOKEN: ${{ inputs.token }}
+        PROJECT: ${{ inputs.project }}
+        TAG: ${{ inputs.tag }}
+        PACKAGE: ${{ inputs.package }}
+        DIR: ${{ inputs.files }}
+      run: |
+        api=https://gitlab.com/api/v4
+        pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$PROJECT")
+        version=${TAG#v}
+        have_release=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/releases/$TAG")
+        for f in "$DIR"/*; do
+          name=$(basename "$f")
+          curl --fail --silent --show-error -H "PRIVATE-TOKEN: $GL_TOKEN" \
+            --upload-file "$f" "$api/projects/$pid/packages/generic/$PACKAGE/$version/$name" > /dev/null
+          link="$api/projects/$pid/packages/generic/$PACKAGE/$version/$name"
+          echo "Uploaded $name" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$have_release" = "200" ]; then
+            curl --silent --show-error -H "PRIVATE-TOKEN: $GL_TOKEN" \
+              --data-urlencode "name=$name" --data-urlencode "url=$link" --data "link_type=package" \
+              "$api/projects/$pid/releases/$TAG/assets/links" > /dev/null
+          fi
+        done
+        if [ "$have_release" != "200" ]; then
+          echo "::warning::No release $TAG in $PROJECT yet; files are in the package registry but not linked."
+        fi

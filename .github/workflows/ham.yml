@@ -1,0 +1,92 @@
+name: NOTORYX Core Ham macOS
+
+# Universal (Intel + Apple silicon) NOTORYX Core Ham.app from GitLab Notoryx/NOTORYX-Core-Ham.
+# Ad hoc signed, not notarized: first launch needs Open Anyway in
+# System Settings > Privacy & Security.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+      tag:
+        description: Release tag to attach the zip to on GitLab (empty = build only)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: src
+        uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-Core-Ham
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Use Xcode 26
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          test -n "$XCODE" || { echo "No Xcode 26 on this runner"; exit 1; }
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.6'
+          channel: stable
+          cache: true
+      - name: Build universal macOS app
+        working-directory: src
+        env:
+          GIPHY_API_KEY: ${{ secrets.GIPHY_API_KEY }}
+        run: |
+          flutter pub get
+          flutter build macos --dart-define=GIPHY_API_KEY=$GIPHY_API_KEY --release
+      - name: Check the app runs on Intel and Apple silicon
+        working-directory: src
+        run: |
+          APP="build/macos/Build/Products/Release/NOTORYX Core Ham.app"
+          test -d "$APP"
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/NOTORYX Core Ham")
+          echo "Architectures: $ARCHS"
+          case "$ARCHS" in *x86_64*) ;; *) echo "No Intel (x86_64) slice"; exit 1;; esac
+          case "$ARCHS" in *arm64*) ;; *) echo "No Apple silicon (arm64) slice"; exit 1;; esac
+          # Impeller scrambles text on some Intel Macs; the app must ship with it off.
+          test "$(/usr/libexec/PlistBuddy -c 'Print :FLTEnableImpeller' "$APP/Contents/Info.plist")" = "false" \
+            || { echo "FLTEnableImpeller must be false"; exit 1; }
+          find "$APP/Contents/Frameworks" -type f -perm -u+x | while read -r f; do
+            if file "$f" | grep -q "Mach-O" && ! lipo -archs "$f" | grep -q x86_64; then
+              echo "Missing x86_64 in $f"; exit 1
+            fi
+          done
+      - name: Sign ad hoc and package
+        working-directory: src
+        run: |
+          APP="build/macos/Build/Products/Release/NOTORYX Core Ham.app"
+          codesign --force --deep --sign - "$APP"
+          codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$APP"
+          codesign --verify --deep --strict "$APP"
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d+ -f1)
+          mkdir -p ../dist
+          ditto -c -k --keepParent "$APP" "../dist/NOTORYX-Core-Ham-$VERSION-macOS-universal.zip"
+          cd ../dist
+          shasum -a 256 *.zip > SHA256SUMS-macOS.txt
+          cat SHA256SUMS-macOS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ham-macos
+          path: dist/
+          retention-days: 30
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-core-ham-releases
+          tag: ${{ inputs.tag }}
+          package: ham-macos
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}

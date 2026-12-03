@@ -1,0 +1,93 @@
+name: NOTORYX Ops macOS
+
+# NOTORYX Ops.app from GitLab Notoryx/NOTORYX-Ops: the wheel is built on Linux
+# (dashboard + Python package), then wrapped into the Mac app.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+      tag:
+        description: Release tag to attach the zip to on GitLab (empty = build only)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.wheel.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-Ops
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dashboard
+        working-directory: src
+        run: cd web && npm ci && npm run build
+      - name: Wheel
+        id: wheel
+        working-directory: src
+        run: |
+          rm -rf src/notoryx_ops/web && cp -R web/dist src/notoryx_ops/web
+          pip install build
+          python -m build --wheel --outdir ../wheel
+          VERSION=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          unzip -l ../wheel/*.whl | grep -q "notoryx_ops/web/index.html"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ops-wheel
+          path: wheel/*.whl
+          retention-days: 2
+
+  mac:
+    needs: wheel
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-Ops
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ops-wheel
+          path: parts
+      - name: Mac app
+        env:
+          V: ${{ needs.wheel.outputs.version }}
+        run: |
+          mkdir -p mac dist
+          (cd src && macos/build-app.sh "../parts/notoryx_ops-$V-py3-none-any.whl" ../mac)
+          lipo -archs "mac/NOTORYX Ops.app/Contents/MacOS/NOTORYX Ops"
+          codesign -v "mac/NOTORYX Ops.app"
+          ditto -c -k --keepParent "mac/NOTORYX Ops.app" "dist/notoryx-ops-$V-mac.zip"
+          cd dist && shasum -a 256 *.zip > SHA256SUMS-mac.txt && cat SHA256SUMS-mac.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ops-macos
+          path: dist/
+          retention-days: 30
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-ops-releases
+          tag: ${{ inputs.tag }}
+          package: ops-macos
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}
