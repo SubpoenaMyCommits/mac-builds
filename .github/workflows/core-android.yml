@@ -1,5 +1,6 @@
 name: NOTORYX Core Android (fetch / publish)
 
+# build:   builds the unsigned ARM64 APK here (more memory than GitLab's runner).
 # fetch:   downloads the unsigned APK from the latest successful GitLab CI
 #          android-apk job on <ref> and keeps it as a workflow artifact.
 # publish: takes the release-key-signed files from the DRAFT GitHub release
@@ -16,9 +17,9 @@ on:
         required: true
         default: fetch
         type: choice
-        options: [fetch, publish]
+        options: [build, fetch, publish]
       ref:
-        description: "fetch: source branch in Notoryx/notoryx-core"
+        description: "build/fetch: source branch in Notoryx/notoryx-core"
         required: false
         default: dev
       tag:
@@ -34,6 +35,42 @@ env:
   RELEASES: notoryx1/notoryx-core-releases
 
 jobs:
+  build:
+    if: inputs.mode == 'build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/notoryx-core
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.47.6
+          channel: stable
+      - name: Build APK
+        working-directory: src
+        env:
+          GIPHY_API_KEY: ${{ secrets.GIPHY_API_KEY }}
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64 --dart-define=GIPHY_API_KEY=${GIPHY_API_KEY:-}
+          VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk "../dist/NOTORYX-Core-${VERSION}-arm64-v8a.apk"
+          ls -l ../dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-android-unsigned
+          path: dist/*.apk
+          retention-days: 7
+
   fetch:
     if: inputs.mode == 'fetch'
     runs-on: ubuntu-latest
