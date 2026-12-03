@@ -1,0 +1,87 @@
+name: NOTORYX PRO check
+
+# The checks PRO's own CI ran (lock file, generated code, format, analyze,
+# tests, independence, Android compile) for a branch or commit of GitLab
+# notoryx1/notoryx-pro, e.g. a merge request. GitLab has no minutes left.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: GitLab branch, tag or commit (empty = default branch)
+        required: false
+        default: ''
+
+run-name: PRO check ${{ inputs.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-pro
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - run: flutter pub get
+      - name: Lock file is up to date
+        run: git diff --exit-code --stat -- pubspec.lock
+      - name: Generated database code is up to date
+        run: |
+          dart run build_runner build --delete-conflicting-outputs
+          git diff --exit-code -- lib
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test --timeout 90s
+
+  independence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-pro
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Check for meshcore-open code
+        run: |
+          git clone --depth 1 https://github.com/zjs81/meshcore-open.git "$RUNNER_TEMP/meshcore-open"
+          cd src && python3 -I tools/check_independence.py "$RUNNER_TEMP/meshcore-open" .
+
+  android-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-pro
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - run: flutter pub get
+      - name: Build debug APK (checks the Android project compiles)
+        run: flutter build apk --debug
