@@ -1,7 +1,8 @@
-name: NOTORYX Ops macOS
+name: NOTORYX Ops macOS and Windows
 
-# NOTORYX Ops.app from GitLab Notoryx/NOTORYX-Ops: the wheel is built on Linux
-# (dashboard + Python package), then wrapped into the Mac app.
+# Universal (Intel + Apple silicon) NOTORYX Ops.app and Windows x64 exe,
+# from GitLab Notoryx/NOTORYX-Ops. The wheel is built on Linux
+# (dashboard + Python package), then wrapped into platform apps.
 on:
   workflow_dispatch:
     inputs:
@@ -89,5 +90,68 @@ jobs:
           project: notoryx1/notoryx-ops-releases
           tag: ${{ inputs.tag }}
           package: ops-macos
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}
+
+  windows:
+    needs: wheel
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-Ops
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ops-wheel
+          path: parts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Windows exe
+        env:
+          V: ${{ needs.wheel.outputs.version }}
+        shell: pwsh
+        run: |
+          $WHL = (Get-ChildItem parts\*.whl | Select-Object -First 1).FullName
+          pip install $WHL pyinstaller --quiet
+          pyinstaller `
+            --onefile `
+            --console `
+            --name "NOTORYX Ops" `
+            --distpath exe-out `
+            --hidden-import "uvicorn.logging" `
+            --hidden-import "uvicorn.loops" `
+            --hidden-import "uvicorn.loops.auto" `
+            --hidden-import "uvicorn.loops.asyncio" `
+            --hidden-import "uvicorn.protocols" `
+            --hidden-import "uvicorn.protocols.http" `
+            --hidden-import "uvicorn.protocols.http.auto" `
+            --hidden-import "uvicorn.protocols.http.h11_impl" `
+            --hidden-import "uvicorn.protocols.websockets" `
+            --hidden-import "uvicorn.protocols.websockets.auto" `
+            --hidden-import "uvicorn.protocols.websockets.websockets_impl" `
+            --hidden-import "uvicorn.lifespan" `
+            --hidden-import "uvicorn.lifespan.off" `
+            --hidden-import "uvicorn.lifespan.on" `
+            --collect-all "notoryx_ops" `
+            src\windows\launcher.py
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "exe-out\NOTORYX Ops.exe" -DestinationPath "dist\notoryx-ops-$env:V-windows.zip" -Force
+          $hash = (Get-FileHash "dist\notoryx-ops-$env:V-windows.zip" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS-windows.txt", "$hash  notoryx-ops-$env:V-windows.zip`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ops-windows
+          path: dist/
+          retention-days: 30
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-ops-releases
+          tag: ${{ inputs.tag }}
+          package: ops-windows
           files: dist
           token: ${{ secrets.GITLAB_TOKEN }}
