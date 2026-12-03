@@ -11,7 +11,7 @@ on:
         required: false
         default: ''
       tag:
-        description: Release tag to attach the zip to on GitLab (empty = build only)
+        description: Release tag to attach the zip to on GitLab (empty = upload as build-N only)
         required: false
         default: ''
 

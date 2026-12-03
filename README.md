@@ -2,7 +2,7 @@
 
 macOS builds for NOTORYX apps whose source lives in private GitLab projects. Each workflow
 clones its project from GitLab with the `GITLAB_TOKEN` secret, builds on GitHub's
-macOS runners, keeps the zip as a workflow artifact, and, when a release tag is
+macOS runners, keeps the zip as a workflow artifact, uploads it to the GitLab releases project's package registry (as build-N), and, when a release tag is
 given, uploads it to that GitLab release.
 
 | Workflow | Builds |

@@ -1,13 +1,14 @@
 name: Upload to a GitLab release
 description: >
-  Uploads files to the generic package registry of a GitLab releases project
-  and links them from the release for the given tag. Does nothing when tag is empty.
+  Uploads files to the generic package registry of a GitLab releases project.
+  With a tag they go under that version and are linked from the release;
+  without one they go under build-<run number>.
 inputs:
   project:
     description: GitLab releases project path, e.g. notoryx1/notoryx-core-releases
     required: true
   tag:
-    description: Release tag, e.g. v10.1.0-rc.35; empty skips the upload
+    description: Release tag, e.g. v10.1.0-rc.35; empty uploads as build-<run number>
     required: false
     default: ''
   package:
@@ -22,8 +23,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: inputs.tag != ''
-      shell: bash
+    - shell: bash
       env:
         GL_TOKEN: ${{ inputs.token }}
         PROJECT: ${{ inputs.project }}
@@ -33,8 +33,13 @@ runs:
       run: |
         api=https://gitlab.com/api/v4
         pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$PROJECT")
-        version=${TAG#v}
-        have_release=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/releases/$TAG")
+        if [ -n "$TAG" ]; then
+          version=${TAG#app-}; version=${version#v}
+          have_release=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/releases/$TAG")
+        else
+          version="build-${GITHUB_RUN_NUMBER}"
+          have_release=none
+        fi
         for f in "$DIR"/*; do
           name=$(basename "$f")
           curl --fail --silent --show-error -H "PRIVATE-TOKEN: $GL_TOKEN" \
@@ -47,6 +52,7 @@ runs:
               "$api/projects/$pid/releases/$TAG/assets/links" > /dev/null
           fi
         done
-        if [ "$have_release" != "200" ]; then
+        echo "Files: https://gitlab.com/$PROJECT/-/packages (package $PACKAGE, version $version)" >> "$GITHUB_STEP_SUMMARY"
+        if [ -n "$TAG" ] && [ "$have_release" != "200" ]; then
           echo "::warning::No release $TAG in $PROJECT yet; files are in the package registry but not linked."
         fi
