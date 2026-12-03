@@ -1,6 +1,6 @@
 name: NOTORYX Core Ham macOS
 
-# Universal (Intel + Apple silicon) NOTORYX Core Ham.app from GitLab Notoryx/NOTORYX-Core-Ham.
+# Universal (Intel + Apple silicon) NOTORYX Core Ham.app from GitLab notoryx1/notoryx-core-ham.
 # Ad hoc signed, not notarized: first launch needs Open Anyway in
 # System Settings > Privacy & Security.
 on:
@@ -27,7 +27,7 @@ jobs:
       - id: src
         uses: ./.github/actions/gitlab-source
         with:
-          project: Notoryx/NOTORYX-Core-Ham
+          project: notoryx1/notoryx-core-ham
           ref: ${{ inputs.ref }}
           token: ${{ secrets.GITLAB_TOKEN }}
       - name: Use Xcode 26

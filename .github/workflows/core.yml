@@ -1,6 +1,6 @@
 name: NOTORYX Core macOS
 
-# Universal (Intel + Apple silicon) NOTORYX Core.app from GitLab Notoryx/notoryx-core.
+# Universal (Intel + Apple silicon) NOTORYX Core.app from GitLab notoryx1/notoryx-core.
 # Ad hoc signed, not notarized: first launch needs Open Anyway in
 # System Settings > Privacy & Security.
 on:
@@ -27,7 +27,7 @@ jobs:
       - id: src
         uses: ./.github/actions/gitlab-source
         with:
-          project: Notoryx/notoryx-core
+          project: notoryx1/notoryx-core
           ref: ${{ inputs.ref }}
           token: ${{ secrets.GITLAB_TOKEN }}
       - name: Use Xcode 26
