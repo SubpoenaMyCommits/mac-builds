@@ -1,0 +1,66 @@
+name: Push commits to GitLab
+
+# Takes a git bundle from the DRAFT GitHub release <draft> in this repo
+# (drafts are not public), replays the commits <base>..<tip> onto
+# <onto> of the GitLab project as branch <branch>, pushes it, and deletes
+# the draft. Lets the Mac send work to GitLab without a token on the Mac.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: GitLab project, e.g. Notoryx/notoryx-core
+        required: true
+        default: Notoryx/notoryx-core
+      draft:
+        description: Draft release tag holding changes.bundle
+        required: true
+      base:
+        description: Commit in the bundle the work starts after (not pushed)
+        required: true
+      tip:
+        description: Ref in the bundle to push, e.g. refs/heads/feat/x
+        required: true
+      onto:
+        description: GitLab branch to replay onto
+        required: true
+        default: dev
+      branch:
+        description: New GitLab branch name
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${{ inputs.draft }}" -R "$GITHUB_REPOSITORY" -p changes.bundle
+      - name: Replay onto GitLab and push
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          PROJECT: ${{ inputs.project }}
+          BASE: ${{ inputs.base }}
+          TIP: ${{ inputs.tip }}
+          ONTO: ${{ inputs.onto }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          git config --global user.name "Notoryx Ops"
+          git config --global user.email "hello@meshmayhem.org"
+          git clone --quiet --branch "$ONTO" "https://oauth2:${GL_TOKEN}@gitlab.com/${PROJECT}.git" src
+          cd src
+          git bundle verify ../changes.bundle
+          git fetch --quiet ../changes.bundle "$TIP:refs/bundle/tip"
+          git switch --quiet -c "$BRANCH"
+          git cherry-pick "$BASE..refs/bundle/tip"
+          git log --oneline "origin/$ONTO..HEAD" | tee -a "$GITHUB_STEP_SUMMARY"
+          git push --quiet origin "$BRANCH"
+      - name: Delete the draft
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "${{ inputs.draft }}" -R "$GITHUB_REPOSITORY" --yes
