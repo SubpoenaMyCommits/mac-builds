@@ -10,15 +10,98 @@ on:
         required: false
         default: ''
       tag:
-        description: Release tag to attach the zips to on GitLab (empty = build only)
+        description: Release tag to publish on GitLab, e.g. v0.42.0-test.42 (empty = build only)
         required: false
         default: ''
+      platforms:
+        description: Which builds to make
+        required: false
+        default: all
+        type: choice
+        options: [all, android, desktop]
 
 permissions:
   contents: read
 
 jobs:
+  android:
+    if: inputs.platforms != 'desktop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: notoryx1/notoryx-pro
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Release signing key
+        working-directory: src
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Add the four ANDROID_* signing secrets to this repo first (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > android/release.p12
+          {
+            echo "storeFile=release.p12"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > android/key.properties
+      - name: Build
+        working-directory: src
+        run: |
+          flutter pub get
+          # Phone-only build first; the universal build overwrites the output.
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk app-arm64.apk
+          flutter build apk --release
+      - name: Check the APK signer
+        working-directory: src
+        env:
+          # Public fingerprint of the NOTORYX PRO release certificate.
+          EXPECTED: 7419f685d2fbfdf533c2ee32034477531e3a414d8574320b079fc913183afa70
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for apk in build/app/outputs/flutter-apk/app-release.apk app-arm64.apk; do
+            "$apksigner" verify --print-certs "$apk" > signer.txt
+            if ! grep -qi "SHA-256 digest: $EXPECTED" signer.txt; then
+              echo "::error::$apk is not signed with the NOTORYX PRO release key"
+              exit 1
+            fi
+          done
+          rm -f android/release.p12 android/key.properties
+      - name: Name and checksum the APKs
+        working-directory: src
+        run: |
+          version=$(grep '^version:' pubspec.yaml | cut -d' ' -f2 | cut -d+ -f1)
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk "../dist/NOTORYX-PRO-$version-android.apk"
+          cp app-arm64.apk "../dist/NOTORYX-PRO-$version-android-arm64.apk"
+          cd ../dist && sha256sum *.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pro-android
+          path: dist/
+          retention-days: 30
+
   macos:
+    if: inputs.platforms != 'android'
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
@@ -53,6 +136,7 @@ jobs:
           retention-days: 30
 
   windows:
+    if: inputs.platforms != 'android'
     # local_auth_windows still needs /await, which Visual Studio 2026 removed.
     runs-on: windows-2022
     timeout-minutes: 60
@@ -90,27 +174,63 @@ jobs:
           retention-days: 30
 
   publish:
-    if: inputs.tag != ''
-    needs: [macos, windows]
+    # Runs when every build that was asked for succeeded.
+    if: >-
+      always() && inputs.tag != '' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    needs: [android, macos, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: Make the GitLab release if it isn't there yet
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          api="https://gitlab.com/api/v4/projects/notoryx1%2Fnotoryx-pro-releases"
+          have=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/releases/$TAG")
+          if [ "$have" != "200" ]; then
+            status=$(jq -n --arg tag "$TAG" \
+              '{name: $tag, tag_name: $tag, ref: "main",
+                description: ("## " + $tag + "\n\nTest build. Test builds can have bugs.")}' |
+              curl -s -o release.json -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" \
+                -H "Content-Type: application/json" --data @- "$api/releases")
+            [ "$status" = "201" ] || { echo "::error::Release creation failed: HTTP $status"; cat release.json; exit 1; }
+            echo "Created release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: needs.android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: pro-android
+          path: dist-android
+      - if: needs.android.result == 'success'
+        uses: ./.github/actions/gitlab-upload
+        with:
+          project: notoryx1/notoryx-pro-releases
+          tag: ${{ inputs.tag }}
+          package: NOTORYX-PRO
+          files: dist-android
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - if: needs.macos.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: pro-macos
           path: dist-macos
-      - uses: actions/download-artifact@v4
+      - if: needs.windows.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: pro-windows
           path: dist-windows
-      - uses: ./.github/actions/gitlab-upload
+      - if: needs.macos.result == 'success'
+        uses: ./.github/actions/gitlab-upload
         with:
           project: notoryx1/notoryx-pro-releases
           tag: ${{ inputs.tag }}
           package: pro-macos
           files: dist-macos
           token: ${{ secrets.GITLAB_TOKEN }}
-      - uses: ./.github/actions/gitlab-upload
+      - if: needs.windows.result == 'success'
+        uses: ./.github/actions/gitlab-upload
         with:
           project: notoryx1/notoryx-pro-releases
           tag: ${{ inputs.tag }}
