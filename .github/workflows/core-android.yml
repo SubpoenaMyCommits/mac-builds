@@ -19,7 +19,7 @@ on:
         type: choice
         options: [build, fetch, publish]
       ref:
-        description: "build/fetch: source branch in notoryx1/notoryx-core"
+        description: "build/fetch: source branch in Notoryx/notoryx-core"
         required: false
         default: dev
       tag:
@@ -31,7 +31,7 @@ permissions:
   contents: write
 
 env:
-  SOURCE: notoryx1/notoryx-core
+  SOURCE: Notoryx/notoryx-core
   RELEASES: notoryx1/notoryx-core-releases
 
 jobs:
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/gitlab-source
         with:
-          project: notoryx1/notoryx-core
+          project: Notoryx/notoryx-core
           ref: ${{ inputs.ref }}
           token: ${{ secrets.GITLAB_TOKEN }}
       - uses: actions/setup-java@v4

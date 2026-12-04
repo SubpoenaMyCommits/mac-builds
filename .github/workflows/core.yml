@@ -27,7 +27,7 @@ jobs:
       - id: src
         uses: ./.github/actions/gitlab-source
         with:
-          project: notoryx1/notoryx-core
+          project: Notoryx/notoryx-core
           ref: ${{ inputs.ref }}
           token: ${{ secrets.GITLAB_TOKEN }}
       - name: Use Xcode 26
