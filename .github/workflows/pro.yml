@@ -53,10 +53,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::Add the four ANDROID_* signing secrets to this repo first (Settings > Secrets and variables > Actions)."
-            exit 1
+            # No release key here: build with a throwaway key. The APKs are kept
+            # as the artifact pro-android-unsigned, signed with the release key
+            # on the Mac, then published with publish-staged.yml.
+            keytool -genkeypair -storetype PKCS12 -keystore android/release.p12 -alias throwaway \
+              -storepass throwaway -keypass throwaway -keyalg RSA -keysize 2048 -validity 2 \
+              -dname "CN=throwaway build key"
+            KEYSTORE_PASSWORD=throwaway; KEY_ALIAS=throwaway; KEY_PASSWORD=throwaway
+            echo "UNSIGNED=1" >> "$GITHUB_ENV"
+            echo "::warning::No signing secrets: these APKs are NOT release signed."
+          else
+            echo "$KEYSTORE_BASE64" | base64 -d > android/release.p12
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > android/release.p12
           {
             echo "storeFile=release.p12"
             echo "storePassword=$KEYSTORE_PASSWORD"
@@ -77,6 +85,8 @@ jobs:
           # Public fingerprint of the NOTORYX PRO release certificate.
           EXPECTED: 7419f685d2fbfdf533c2ee32034477531e3a414d8574320b079fc913183afa70
         run: |
+          rm -f android/release.p12 android/key.properties
+          if [ -n "$UNSIGNED" ]; then exit 0; fi
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           for apk in build/app/outputs/flutter-apk/app-release.apk app-arm64.apk; do
             "$apksigner" verify --print-certs "$apk" > signer.txt
@@ -96,7 +106,7 @@ jobs:
           cd ../dist && sha256sum *.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: pro-android
+          name: ${{ env.UNSIGNED && 'pro-android-unsigned' || 'pro-android' }}
           path: dist/
           retention-days: 30
 
@@ -199,12 +209,14 @@ jobs:
             [ "$status" = "201" ] || { echo "::error::Release creation failed: HTTP $status"; cat release.json; exit 1; }
             echo "Created release $TAG" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - if: needs.android.result == 'success'
+      - id: android
+        if: needs.android.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: pro-android
           path: dist-android
-      - if: needs.android.result == 'success'
+      - if: steps.android.outcome == 'success'
         uses: ./.github/actions/gitlab-upload
         with:
           project: notoryx1/notoryx-pro-releases

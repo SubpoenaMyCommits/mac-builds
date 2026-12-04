@@ -1,0 +1,82 @@
+name: Publish staged files to GitLab
+
+# Takes files that were signed on the Mac and staged in a DRAFT GitHub release
+# of this repo (drafts are not public), checks their SHA256SUMS files, uploads
+# them to a GitLab releases project (creating the release if needed, with notes
+# from release-notes/ when given), then deletes the draft.
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Name (tag) of the draft release here that holds the files
+        required: true
+      project:
+        description: GitLab releases project, e.g. notoryx1/notoryx-pro-releases
+        required: true
+      tag:
+        description: Release tag on GitLab, e.g. v0.42.0-test.42
+        required: true
+      package:
+        description: Package name in the GitLab registry
+        required: true
+      notes:
+        description: Notes file under release-notes/, e.g. pro/v0.42.0-test.42.md (optional)
+        required: false
+        default: ''
+
+run-name: Publish ${{ inputs.tag }} to ${{ inputs.project }}
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the files from the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          mkdir dist
+          gh release download "$DRAFT" -R "$GITHUB_REPOSITORY" -D dist
+          ls -l dist
+          cd dist
+          ls SHA256SUMS* > /dev/null
+          for f in SHA256SUMS*; do sha256sum -c "$f"; done
+      - name: Make the GitLab release if it isn't there yet
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          PROJECT: ${{ inputs.project }}
+          TAG: ${{ inputs.tag }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$PROJECT")
+          api="https://gitlab.com/api/v4/projects/$pid"
+          have=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/releases/$TAG")
+          if [ "$have" != "200" ]; then
+            notes="release-notes/$NOTES"
+            if [ -z "$NOTES" ] || [ ! -f "$notes" ]; then
+              notes=default-notes.md
+              printf '## %s\n\nTest build. Test builds can have bugs.\n' "$TAG" > "$notes"
+            fi
+            status=$(jq -n --arg tag "$TAG" --rawfile notes "$notes" \
+              '{name: $tag, tag_name: $tag, ref: "main", description: $notes}' |
+              curl -s -o release.json -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" \
+                -H "Content-Type: application/json" --data @- "$api/releases")
+            [ "$status" = "201" ] || { echo "::error::Release creation failed: HTTP $status"; cat release.json; exit 1; }
+            echo "Created release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: ./.github/actions/gitlab-upload
+        with:
+          project: ${{ inputs.project }}
+          tag: ${{ inputs.tag }}
+          package: ${{ inputs.package }}
+          files: dist
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Delete the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: gh release delete "$DRAFT" -R "$GITHUB_REPOSITORY" --yes
