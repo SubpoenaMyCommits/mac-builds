@@ -105,8 +105,13 @@ jobs:
         run: |
           aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
           for apk in "$RUNNER_TEMP"/dist/*.apk; do
-            unzip -l "$apk" | grep -E 'ic_launcher(_foreground|_monochrome)?\.(png|xml)' | tee "$RUNNER_TEMP/icons.txt"
-            test "$(grep -c ic_launcher_foreground "$RUNNER_TEMP/icons.txt")" -ge 5
+            # Release builds shorten resource file names, so ask aapt2 for the
+            # resource table instead of looking at file names in the zip.
+            "$aapt" dump resources "$apk" > "$RUNNER_TEMP/resources.txt"
+            for name in ic_launcher ic_launcher_foreground ic_launcher_monochrome; do
+              grep -E "mipmap/$name( |$)" "$RUNNER_TEMP/resources.txt" | head -1
+              grep -qE "mipmap/$name( |$)" "$RUNNER_TEMP/resources.txt"
+            done
             "$aapt" dump badging "$apk" | grep -F "application-label:'NOTORYX RECON'"
           done
       - uses: actions/upload-artifact@v4
