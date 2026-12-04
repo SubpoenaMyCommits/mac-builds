@@ -3,6 +3,7 @@ name: NOTORYX RECON
 # Checks (analyze + tests) and the Android and Linux builds for GitLab
 # Notoryx/NOTORYX-RECON. GitLab has no minutes left, so they run here.
 # The source keeps no platform folders, so each build creates its own.
+# The screenshots job renders the real screens with sample frames.
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +18,7 @@ on:
           - all
           - android
           - linux
+          - screenshots
           - none
         default: all
 
@@ -75,12 +77,25 @@ jobs:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      - name: Install the icon renderer
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
       - name: Create the Android project
         run: |
           name=$(sed -n 's/^name: *//p' pubspec.yaml | head -1)
           flutter create --platforms android --org com.notoryx --project-name "$name" --no-pub .
+          bash tool/apply_android_branding.sh
       - run: flutter pub get
       - run: flutter build apk --debug
+      - name: Check the icon and name are in the APK
+        run: |
+          apk=build/app/outputs/flutter-apk/app-debug.apk
+          unzip -l "$apk" | grep -E 'ic_launcher(_foreground|_monochrome)?\.(png|xml)' | tee "$RUNNER_TEMP/icons.txt"
+          test "$(grep -c ic_launcher_foreground "$RUNNER_TEMP/icons.txt")" -ge 5
+          aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          "$aapt" dump badging "$apk" | grep -F "application-label:'NOTORYX RECON'"
       - uses: actions/upload-artifact@v4
         with:
           name: recon-android-debug
@@ -125,5 +140,43 @@ jobs:
         with:
           name: recon-linux-x64
           path: ${{ runner.temp }}/recon-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  screenshots:
+    needs: check
+    if: inputs.platforms == 'all' || inputs.platforms == 'screenshots'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gitlab-source
+        with:
+          project: Notoryx/NOTORYX-RECON
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GITLAB_TOKEN }}
+      - name: Install fonts and the icon renderer
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core librsvg2-bin
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      - run: flutter test tool/screenshots/screenshots_test.dart
+      - name: Render the app icon
+        run: |
+          rsvg-convert -w 512 -h 512 branding/icon/recon_icon.svg -o build/screenshots/00_app_icon.png
+          ls -la build/screenshots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recon-screenshots
+          path: src/build/screenshots/*.png
           if-no-files-found: error
           retention-days: 7
