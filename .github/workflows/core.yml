@@ -82,6 +82,27 @@ jobs:
           name: core-macos
           path: dist/
           retention-days: 30
+      - name: Create GitLab release if missing
+        if: inputs.tag != ''
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          api=https://gitlab.com/api/v4
+          pid=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "notoryx1/notoryx-core-releases")
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/projects/$pid/releases/$TAG")
+          if [ "$code" != "200" ]; then
+            zip=$(ls dist/*.zip | head -1)
+            full=$(basename "$zip" | sed -E 's/^NOTORYX-Core-(.*)-macOS-universal\.zip$/\1/')
+            printf '## NOTORYX Core %s\n\nmacOS universal build.\n\nFiles are listed under Assets below.\n' "$full" > notes.md
+            curl -sf -H "PRIVATE-TOKEN: $GL_TOKEN" \
+              --data-urlencode "tag_name=$TAG" --data-urlencode "ref=main" \
+              --data-urlencode "name=NOTORYX Core $full" --data-urlencode "description@notes.md" \
+              "$api/projects/$pid/releases" > /dev/null
+            echo "Created GitLab release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Release $TAG already exists" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: ./.github/actions/gitlab-upload
         with:
           project: notoryx1/notoryx-core-releases
