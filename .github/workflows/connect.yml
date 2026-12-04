@@ -251,6 +251,23 @@ jobs:
         with:
           name: connect-windows
           path: dist-windows
+      - name: Make the GitLab release if it isn't there yet
+        env:
+          GL_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          api="https://gitlab.com/api/v4/projects/notoryx1%2Fnotoryx-connect-releases"
+          have=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/releases/$TAG")
+          if [ "$have" != "200" ]; then
+            notes="release-notes/connect/$TAG.md"
+            [ -f "$notes" ] || printf '## %s\n\nTest build. Test builds can have bugs.\n' "$TAG" > "$notes"
+            status=$(jq -n --arg tag "$TAG" --rawfile notes "$notes" \
+              '{name: $tag, tag_name: $tag, ref: "main", description: $notes}' |
+              curl -s -o release.json -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" \
+                -H "Content-Type: application/json" --data @- "$api/releases")
+            [ "$status" = "201" ] || { echo "::error::Release creation failed: HTTP $status"; cat release.json; exit 1; }
+            echo "Created release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: ./.github/actions/gitlab-upload
         with:
           project: notoryx1/notoryx-connect-releases

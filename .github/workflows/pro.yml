@@ -190,9 +190,10 @@ jobs:
           api="https://gitlab.com/api/v4/projects/notoryx1%2Fnotoryx-pro-releases"
           have=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" "$api/releases/$TAG")
           if [ "$have" != "200" ]; then
-            status=$(jq -n --arg tag "$TAG" \
-              '{name: $tag, tag_name: $tag, ref: "main",
-                description: ("## " + $tag + "\n\nTest build. Test builds can have bugs.")}' |
+            notes="release-notes/pro/$TAG.md"
+            [ -f "$notes" ] || printf '## %s\n\nTest build. Test builds can have bugs.\n' "$TAG" > "$notes"
+            status=$(jq -n --arg tag "$TAG" --rawfile notes "$notes" \
+              '{name: $tag, tag_name: $tag, ref: "main", description: $notes}' |
               curl -s -o release.json -w '%{http_code}' -H "PRIVATE-TOKEN: $GL_TOKEN" \
                 -H "Content-Type: application/json" --data @- "$api/releases")
             [ "$status" = "201" ] || { echo "::error::Release creation failed: HTTP $status"; cat release.json; exit 1; }
